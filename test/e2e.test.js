@@ -138,3 +138,17 @@ test("CLI --flag=value form works and explain is case-insensitive", () => {
   assert.equal(explain.code, 0);
   assert.match(explain.stdout, /NPM_TOKEN/);
 });
+
+test("CI composite smoke covers the exposed example and asserts the gate fires", () => {
+  const ci = readFileSync(join(ROOT, ".github/workflows/ci.yml"), "utf8");
+  // Clean smoke passes through the composite action.
+  assert.match(ci, /composite action smoke test \(clean example\)/);
+  assert.match(ci, /path: examples\/clean-repo/);
+  // Exposed smoke runs the same action on the exposed fixture,
+  // tolerates the expected failure, and asserts on the step
+  // outcome so a gate that stops firing turns CI red.
+  assert.match(ci, /composite action smoke test \(exposed example must fail\)/);
+  assert.match(ci, /path: examples\/exposed-repo/);
+  assert.match(ci, /continue-on-error: true/);
+  assert.match(ci, /steps\.cireach-exposed-smoke\.outcome != 'failure'/);
+});

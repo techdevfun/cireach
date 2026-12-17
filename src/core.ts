@@ -38,7 +38,10 @@ export type Verdict = "EXPOSED" | "REVIEW" | "CONTAINED" | "UNKNOWN";
  * on; see ACTOR_OBJECT). Any other actor-related shape - wrong
  * object for the trigger, negation or comparison wrapping such as
  * "(... == 'MEMBER') == false" or "!=", an unanchored contains(),
- * a value outside MEMBER/OWNER/COLLABORATOR, or an author guard on
+ * a double-quoted string literal (GitHub expressions only accept
+ * single-quoted strings, so == "MEMBER" is not valid syntax and
+ * proves nothing), a value outside MEMBER/OWNER/COLLABORATOR, or
+ * an author guard on
  * a trigger with no provable actor object - is "unproven", which
  * downgrades EXPOSED to REVIEW rather than silently trusting it.
  * "never" means if: false.
@@ -464,8 +467,13 @@ function stripOuterParens(term: string): string {
  *   COLLABORATOR, either operand order, bracket form allowed), or
  *   contains(fromJSON('["MEMBER", ...]'),
  *            github.event.<object>.author_association)
- * with every listed value trusted. The match is anchored to the
- * whole term, so negation, "== false", "!=", comparisons against
+ * with every listed value trusted. String literals must be
+ * single-quoted, the only form GitHub expression syntax accepts:
+ * a double-quoted value, bracket property or fromJSON argument is
+ * invalid syntax there and proves nothing (the double quotes
+ * inside the fromJSON argument are JSON, inside a single-quoted
+ * literal, and stay valid). The match is anchored to the whole
+ * term, so negation, "== false", "!=", comparisons against
  * another object, substring contains() and values outside the
  * trusted set all fail and the guard is unproven.
  */
@@ -473,8 +481,8 @@ function isProvableGuardTerm(term: string, actorObject: string): boolean {
   const t = stripOuterParens(term);
   const path =
     `github\\s*\\.\\s*event\\s*\\.\\s*${actorObject}\\s*` +
-    `(?:\\.\\s*author_association|\\[\\s*['"]author_association['"]\\s*\\])`;
-  const value = `['"](MEMBER|OWNER|COLLABORATOR)['"]`;
+    `(?:\\.\\s*author_association|\\[\\s*'author_association'\\s*\\])`;
+  const value = `'(MEMBER|OWNER|COLLABORATOR)'`;
   const equality = new RegExp(
     `^(?:${path}\\s*==\\s*${value}|${value}\\s*==\\s*${path})$`,
     "i",
@@ -503,6 +511,33 @@ function isProvableGuardTerm(term: string, actorObject: string): boolean {
 }
 
 /**
+ * True when the expression contains a double-quoted string literal
+ * outside any single-quoted literal. GitHub expression syntax only
+ * accepts single-quoted strings, so such an expression is invalid
+ * and a guard written that way proves nothing, even when a provable
+ * conjunct sits next to it. Double quotes inside a single-quoted
+ * literal (the JSON in contains(fromJSON('["MEMBER"]'), ...)) are
+ * not string delimiters in the expression and do not count.
+ */
+function hasDoubleQuotedStringLiteral(expr: string): boolean {
+  let inSingle = false;
+  for (let i = 0; i < expr.length; i += 1) {
+    const ch = expr[i] ?? "";
+    if (inSingle) {
+      if (ch === "'") {
+        // GitHub escapes a quote inside a string by doubling it.
+        if (expr[i + 1] === "'") i += 1;
+        else inSingle = false;
+      }
+      continue;
+    }
+    if (ch === "'") inSingle = true;
+    else if (ch === '"') return true;
+  }
+  return false;
+}
+
+/**
  * Classify an if: condition for a workflow with the given triggers.
  * Trusted only when every || branch, for every trigger, contains a
  * provable term on that trigger's actor object as a conjunct (a
@@ -528,6 +563,7 @@ export function parseGuard(
   if (/^false$/i.test(expr)) return "never";
   if (/author_association/i.test(expr)) {
     if (triggers.length === 0) return "unproven";
+    if (hasDoubleQuotedStringLiteral(expr)) return "unproven";
     const branches = splitTopLevel(expr, "||");
     const provable = triggers.every((trigger) => {
       const actorObject = ACTOR_OBJECT[trigger];
@@ -709,7 +745,10 @@ function parseJob(
     }
   }
 
-  const inheritsSecrets = asString(job["secrets"]) === "inherit";
+  // Conservative: any case/whitespace variant of the inherit
+  // keyword is treated as passing every secret, never dropped.
+  const inheritsSecrets =
+    asString(job["secrets"])?.trim().toLowerCase() === "inherit";
 
   const envRaw = job["environment"];
   const environment =
@@ -1008,6 +1047,24 @@ function isLocal(uses: string): boolean {
   return uses.startsWith("./") || uses.startsWith("../");
 }
 
+/**
+ * A reusable-workflow reference whose code cannot move under the
+ * caller: a local workflow in this repository (pinned by the same
+ * commit, and GitHub forbids a ref on it), or a remote workflow
+ * pinned to a full 40-character commit SHA. A branch, tag, short
+ * SHA, missing ref, dynamic expression or missing uses: proves
+ * nothing about which code will receive the secrets.
+ */
+function isProvenPinnedReusableRef(uses: string | null): boolean {
+  if (uses === null) return false;
+  const u = uses.trim();
+  if (u.includes("${{")) return false;
+  if (/^\.\/\.github\/workflows\/[^@\s]+\.ya?ml$/i.test(u)) {
+    return true;
+  }
+  return /^[^@\s/]+\/[^@\s/]+\/[^@\s]+\.ya?ml@[0-9a-f]{40}$/i.test(u);
+}
+
 const GITHUB_HOSTED = /^(ubuntu|windows|macos)-/;
 
 const CLOUD_AUTH_ACTIONS =
@@ -1134,13 +1191,32 @@ export function analyze(workflows: WorkflowInfo[], root?: string): Finding[] {
                 ? "warning"
                 : "error"
               : "warning",
-          secret: null,
+          secret: "(all, via inherit)",
           workflow: wf.file,
           job: job.id,
           trigger: untrusted[0]?.event ?? null,
           line: lineOf(wf.raw, "secrets: inherit"),
           message: `job "${job.id}" passes every repository secret to reusable workflow ${job.reusableUses ?? "(unknown)"} via secrets: inherit`,
           fix: "pass only the named secrets the called workflow needs",
+        });
+      }
+      // A trusted-actor guard proves who fires the job, not whose
+      // code receives the secrets: secrets: inherit to a reusable
+      // workflow at a movable ref is a supply-chain hand-off even
+      // behind a recognised guard, exactly like a secret handed to
+      // an unpinned action. Only a local workflow or a full-SHA
+      // pin is proven immovable.
+      if (job.inheritsSecrets && !isProvenPinnedReusableRef(job.reusableUses)) {
+        add({
+          rule: "SECRETS_INHERIT_UNPINNED_REF",
+          severity: "warning",
+          secret: "(all, via inherit)",
+          workflow: wf.file,
+          job: job.id,
+          trigger: untrusted[0]?.event ?? null,
+          line: lineOf(wf.raw, "secrets: inherit"),
+          message: `job "${job.id}" passes every repository secret via secrets: inherit to reusable workflow ${job.reusableUses ?? "(unknown)"}, which is not pinned to a full commit SHA${jobGuarded ? "; the recognised actor guard proves who fires the job, not whose code the movable ref will resolve to" : "; a moved branch or tag could swap the code that receives every secret"}`,
+          fix: "pin the reusable workflow to a full 40-character commit SHA (or call a local workflow in this repository) so a moved ref cannot swap the code that receives every secret",
         });
       }
 

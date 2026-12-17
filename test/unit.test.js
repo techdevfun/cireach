@@ -1420,3 +1420,166 @@ test("runs-on matrix include values and env override untainting", () => {
   );
   assert.ok(!rules(overridden.findings).includes("PWN_REQUEST_CHECKOUT"));
 });
+
+// --- Regression tests from the independent council round 3 probe
+// (2026-12-17 evening): inherit to a movable ref, double-quoted
+// guard literals, and their relatives.
+
+test("inherit to unpinned reusable ref warns even behind a correct guard", () => {
+  const shape = (uses, extra = []) =>
+    jobYaml("issue_comment", [
+      "if: github.event.comment.author_association == 'MEMBER'",
+      ...(uses === null ? [] : [`uses: ${uses}`]),
+      "secrets: inherit",
+      ...extra,
+    ]);
+  // Movable refs: branch, tag, short SHA, no ref, dynamic, missing.
+  for (const uses of [
+    "octo-org/shared/.github/workflows/deploy.yml@main",
+    "octo-org/shared/.github/workflows/deploy.yml@v1",
+    "octo-org/shared/.github/workflows/deploy.yml@0123456",
+    "octo-org/shared/.github/workflows/deploy.yml",
+    "${{ matrix.workflow }}",
+    null,
+  ]) {
+    const { findings, verdict } = scanOne(shape(uses));
+    assert.equal(verdict, "REVIEW", String(uses));
+    assert.ok(
+      rules(findings).includes("SECRETS_INHERIT_UNPINNED_REF"),
+      String(uses),
+    );
+    // The guard still suppresses the plain inherit finding; only
+    // the movable-ref supply-chain warning remains.
+    assert.ok(!rules(findings).includes("SECRETS_INHERIT"), String(uses));
+  }
+  // Full-SHA pin and local workflow: immovable, guard holds.
+  for (const uses of [
+    "octo-org/shared/.github/workflows/deploy.yml@0123456789abcdef0123456789abcdef01234567",
+    "./.github/workflows/deploy.yml",
+  ]) {
+    const { findings, verdict } = scanOne(shape(uses));
+    assert.equal(verdict, "CONTAINED", uses);
+    assert.ok(!rules(findings).includes("SECRETS_INHERIT_UNPINNED_REF"), uses);
+  }
+  // A local path with a ref is not a valid local reusable call and
+  // proves nothing about the code that receives the secrets.
+  const localRef = scanOne(shape("./.github/workflows/deploy.yml@main"));
+  assert.equal(localRef.verdict, "REVIEW");
+  assert.ok(rules(localRef.findings).includes("SECRETS_INHERIT_UNPINNED_REF"));
+});
+
+test("inherit unpinned relatives: unguarded, trusted trigger, keyword variants", () => {
+  // Unguarded on an untrusted trigger: both findings, EXPOSED.
+  const unguarded = scanOne(
+    jobYaml("issue_comment", [
+      "uses: octo-org/shared/.github/workflows/deploy.yml@main",
+      "secrets: inherit",
+    ]),
+  );
+  assert.equal(unguarded.verdict, "EXPOSED");
+  assert.ok(rules(unguarded.findings).includes("SECRETS_INHERIT"));
+  assert.ok(rules(unguarded.findings).includes("SECRETS_INHERIT_UNPINNED_REF"));
+  // Trusted trigger, no guard: movable ref still warns, like a
+  // secret handed to an unpinned action on workflow_dispatch.
+  const trusted = scanOne(
+    jobYaml("workflow_dispatch", [
+      "uses: octo-org/shared/.github/workflows/deploy.yml@main",
+      "secrets: inherit",
+    ]),
+  );
+  assert.equal(trusted.verdict, "REVIEW");
+  assert.ok(rules(trusted.findings).includes("SECRETS_INHERIT_UNPINNED_REF"));
+  // Pinned on a trusted trigger: only the plain inherit warning.
+  const pinned = scanOne(
+    jobYaml("workflow_dispatch", [
+      "uses: octo-org/shared/.github/workflows/deploy.yml@0123456789abcdef0123456789abcdef01234567",
+      "secrets: inherit",
+    ]),
+  );
+  assert.ok(rules(pinned.findings).includes("SECRETS_INHERIT"));
+  assert.ok(!rules(pinned.findings).includes("SECRETS_INHERIT_UNPINNED_REF"));
+  // Keyword variants are never dropped: quoted and upper-case
+  // inherit behind a correct guard to a movable ref still warn.
+  for (const keyword of ['"inherit"', "INHERIT"]) {
+    const { findings, verdict } = scanOne(
+      jobYaml("issue_comment", [
+        "if: github.event.comment.author_association == 'MEMBER'",
+        "uses: octo-org/shared/.github/workflows/deploy.yml@main",
+        `secrets: ${keyword}`,
+      ]),
+    );
+    assert.equal(verdict, "REVIEW", keyword);
+    assert.ok(
+      rules(findings).includes("SECRETS_INHERIT_UNPINNED_REF"),
+      keyword,
+    );
+  }
+  // Named secrets to a movable reusable ref behind a correct guard
+  // keep warning through SECRET_TO_UNPINNED_ACTION (guard proves
+  // the actor, not the provenance).
+  const named = scanOne(
+    jobYaml("issue_comment", [
+      "if: github.event.comment.author_association == 'MEMBER'",
+      "uses: octo-org/shared/.github/workflows/deploy.yml@main",
+      "secrets:",
+      "  token: ${{ secrets.NPM_TOKEN }}",
+    ]),
+  );
+  assert.equal(named.verdict, "REVIEW");
+  assert.ok(rules(named.findings).includes("SECRET_TO_UNPINNED_ACTION"));
+});
+
+test("guard string literals must be single-quoted (GitHub expression syntax)", () => {
+  // Both directions, directly on parseGuard.
+  assert.equal(
+    parseGuard("github.event.comment.author_association == 'MEMBER'", [
+      "issue_comment",
+    ]),
+    "trusted-actors",
+  );
+  assert.equal(
+    parseGuard('github.event.comment.author_association == "MEMBER"', [
+      "issue_comment",
+    ]),
+    "unproven",
+  );
+  // Double-quoted variants are invalid GitHub expression syntax:
+  // value, reversed value, bracket property, fromJSON argument,
+  // and a double-quoted extra conjunct next to a provable term.
+  const unproven = [
+    'github.event.comment.author_association == "MEMBER"',
+    '"MEMBER" == github.event.comment.author_association',
+    "github.event.comment[\"author_association\"] == 'MEMBER'",
+    "contains(fromJSON(\"['MEMBER']\"), github.event.comment.author_association)",
+    'contains(fromJSON(\'["MEMBER"]\'), github.event.comment["author_association"])',
+    "github.event.comment.author_association == 'MEMBER' && contains(github.event.comment.body, \"/deploy\")",
+    "github.event.comment.author_association == `MEMBER`",
+  ];
+  for (const guard of unproven) {
+    assert.equal(parseGuard(guard, ["issue_comment"]), "unproven", guard);
+    const { findings, verdict } = scanOne(
+      guardedSecretYaml("issue_comment", guard),
+    );
+    assert.equal(verdict, "REVIEW", guard);
+    assert.ok(rules(findings).includes("SECRET_GUARD_UNPROVEN"), guard);
+    assert.ok(!rules(findings).includes("GUARD_RECOGNIZED"), guard);
+  }
+  // Single-quoted forms stay proven, including the JSON double
+  // quotes inside the single-quoted fromJSON argument and a
+  // single-quoted extra conjunct.
+  const proven = [
+    "github.event.comment.author_association == 'MEMBER'",
+    "github.event.comment['author_association'] == 'MEMBER'",
+    'contains(fromJSON(\'["MEMBER", "OWNER"]\'), github.event.comment.author_association)',
+    "github.event.comment.author_association == 'MEMBER' && contains(github.event.comment.body, '/deploy')",
+  ];
+  for (const guard of proven) {
+    assert.equal(parseGuard(guard, ["issue_comment"]), "trusted-actors", guard);
+    const { findings, verdict } = scanOne(
+      guardedSecretYaml("issue_comment", guard),
+    );
+    assert.notEqual(verdict, "EXPOSED", guard);
+    assert.ok(rules(findings).includes("GUARD_RECOGNIZED"), guard);
+    assert.ok(!rules(findings).includes("SECRET_GUARD_UNPROVEN"), guard);
+  }
+});

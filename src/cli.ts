@@ -112,6 +112,8 @@ const RULE_HELP: Record<string, string> = {
   PUBLISH_KEY_BROAD_TRIGGER:
     "A publish/cloud credential is reachable from a broad trigger with no environment gate.",
   SECRETS_INHERIT: "Every repository secret is passed to a reusable workflow.",
+  SECRETS_INHERIT_UNPINNED_REF:
+    "Every repository secret is inherited by a reusable workflow not pinned to a full commit SHA.",
   SECRET_TO_UNPINNED_ACTION:
     "A secret is handed to a third-party action not pinned to a commit SHA.",
   SECRET_IN_RUN: "A secret is interpolated directly into a run script.",

@@ -39,6 +39,22 @@ jobs:
         uses: ./
         with:
           path: examples/clean-repo
+      # The exposed example must trip the gate through the composite
+      # action itself, not only through the CLI dogfood above.
+      # continue-on-error keeps the job alive so the next step can
+      # assert the action step really failed; outcome (not
+      # conclusion) is the pre-continue-on-error result.
+      - name: composite action smoke test (exposed example must fail)
+        id: cireach-exposed-smoke
+        continue-on-error: true
+        uses: ./
+        with:
+          path: examples/exposed-repo
+      - name: assert exposed composite smoke failed the gate
+        if: steps.cireach-exposed-smoke.outcome != 'failure'
+        run: |
+          echo "::error::cireach composite action did not fail on examples/exposed-repo (outcome: ${{ steps.cireach-exposed-smoke.outcome }})"
+          exit 1
       - name: secret scan (grep-based, high-confidence patterns only)
         run: |
           ! grep -rE -i --exclude-dir=node_modules --exclude-dir=.git --exclude=ci.yml -e 'ghp_[A-Za-z0-9]{20,}' -e 'github_pat_[A-Za-z0-9_]{20,}' -e 'AKIA[0-9A-Z]{16}' -e 'BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY' .
