@@ -5,25 +5,25 @@ $ node dist/cli.js scan examples/exposed-repo
 cireach scan: 2 workflow(s), 2 job(s), 3 credential(s) referenced
 [EXPOSED] SECRET_ON_UNTRUSTED_TRIGGER (.github/workflows/pr-labeler.yml job preview)
   secret NPM_TOKEN is issued to job "preview", which an outsider can fire via pull_request_target
-  fix: move secret-bearing work to a trusted trigger (push, release, workflow_dispatch) or gate it behind an environment with required reviewers
+  fix: move secret-bearing work to a trusted trigger (push, release, workflow_dispatch) or gate it behind an environment with required reviewers (verify the protection rules; a named environment alone is not a gate)
 [REVIEW] PUBLISH_KEY_BROAD_TRIGGER (.github/workflows/pr-labeler.yml job preview)
   publish credential NPM_TOKEN is reachable from pull_request_target with no environment gate on job "preview"
-  fix: prefer OIDC trusted publishing; otherwise restrict to release/tag triggers and add an environment with required reviewers
+  fix: prefer OIDC trusted publishing; otherwise restrict to release/tag triggers and require reviewers on the environment (a named environment alone does not prove a gate)
 [EXPOSED] SECRET_ON_UNTRUSTED_TRIGGER (.github/workflows/pr-labeler.yml job preview)
   secret CHAT_WEBHOOK is issued to job "preview", which an outsider can fire via pull_request_target
-  fix: move secret-bearing work to a trusted trigger (push, release, workflow_dispatch) or gate it behind an environment with required reviewers
+  fix: move secret-bearing work to a trusted trigger (push, release, workflow_dispatch) or gate it behind an environment with required reviewers (verify the protection rules; a named environment alone is not a gate)
 [EXPOSED] PWN_REQUEST_CHECKOUT (.github/workflows/pr-labeler.yml job preview)
-  job "preview" checks out the pull request head under pull_request_target, running untrusted code next to repository secrets
+  job "preview" checks out untrusted pull request code (pull_request.head) under pull_request_target, running outsider code next to repository secrets
   fix: check out the base ref only, or split into a pull_request workflow (no secrets) plus a workflow_run publisher that never executes PR code
 [REVIEW] SECRET_TO_UNPINNED_ACTION (.github/workflows/pr-labeler.yml job preview)
   secret CHAT_WEBHOOK is handed to third-party action some-vendor/notify-action@v2, which is not pinned to a full commit SHA
   fix: pin the action to a full 40-character commit SHA so a moved tag cannot swap the code that receives the secret
-[REVIEW] WRITE_TOKEN_UNTRUSTED (.github/workflows/pr-labeler.yml job preview)
-  job "preview" holds write scopes (contents, pull-requests) on outsider-fireable trigger pull_request_target
+[EXPOSED] WRITE_TOKEN_UNTRUSTED (.github/workflows/pr-labeler.yml job preview)
+  job "preview" holds write scopes (contents, pull-requests) on outsider-fireable trigger pull_request_target; contents can publish code or mint credentials, so this is EXPOSED-grade
   fix: drop write scopes from jobs on untrusted triggers; do writes in a separate trusted-trigger job
 [REVIEW] PUBLISH_KEY_BROAD_TRIGGER (.github/workflows/release.yml job release)
   publish credential SIGNING_PRIVATE_KEY is reachable from push with no environment gate on job "release"
-  fix: prefer OIDC trusted publishing; otherwise restrict to release/tag triggers and add an environment with required reviewers
+  fix: prefer OIDC trusted publishing; otherwise restrict to release/tag triggers and require reviewers on the environment (a named environment alone does not prove a gate)
 [REVIEW] SECRET_IN_RUN (.github/workflows/release.yml job release)
   secret SIGNING_PRIVATE_KEY is interpolated directly into a run: script in job "release"
   fix: pass it through env: so it is not baked into the script text and process list
@@ -31,10 +31,10 @@ verdict: EXPOSED
 exit: 1
 
 $ node dist/cli.js inventory examples/exposed-repo
-credential | class | worst trigger trust | triggers | env gate
-CHAT_WEBHOOK | other | untrusted | pull_request_target(untrusted) | no
-NPM_TOKEN | publish | untrusted | pull_request_target(untrusted) | no
-SIGNING_PRIVATE_KEY | publish | trusted | push(trusted) | no
+credential | class | worst trigger trust | triggers | environment
+CHAT_WEBHOOK | other | untrusted | pull_request_target(untrusted) | none
+NPM_TOKEN | publish | untrusted | pull_request_target(untrusted) | none
+SIGNING_PRIVATE_KEY | publish | trusted | push(trusted) | none
 exit: 0
 
 $ node dist/cli.js explain NPM_TOKEN examples/exposed-repo
@@ -42,10 +42,10 @@ NPM_TOKEN (publish credential)
   worst trigger trust: untrusted
   triggers: pull_request_target (untrusted)
   jobs: .github/workflows/pr-labeler.yml:preview
-  environment gate on every job: no
+  environment: none on at least one job
   [EXPOSED] SECRET_ON_UNTRUSTED_TRIGGER: secret NPM_TOKEN is issued to job "preview", which an outsider can fire via pull_request_target
   [REVIEW] PUBLISH_KEY_BROAD_TRIGGER: publish credential NPM_TOKEN is reachable from pull_request_target with no environment gate on job "preview"
-  [EXPOSED] PWN_REQUEST_CHECKOUT: job "preview" checks out the pull request head under pull_request_target, running untrusted code next to repository secrets
+  [EXPOSED] PWN_REQUEST_CHECKOUT: job "preview" checks out untrusted pull request code (pull_request.head) under pull_request_target, running outsider code next to repository secrets
 exit: 0
 
 $ node dist/cli.js scan examples/clean-repo

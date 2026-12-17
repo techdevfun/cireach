@@ -61,13 +61,18 @@ function printInventory(result: ScanResult): void {
     console.log("no credentials referenced in any workflow");
     return;
   }
-  console.log("credential | class | worst trigger trust | triggers | env gate");
+  console.log(
+    "credential | class | worst trigger trust | triggers | environment",
+  );
   for (const entry of result.inventory) {
     const triggers =
       entry.triggers.map((t) => `${t.event}(${t.trust})`).join(", ") ||
       "(none)";
+    const environment = entry.environmentNamed
+      ? "environment named (protection unknown)"
+      : "none";
     console.log(
-      `${entry.name} | ${entry.class} | ${entry.worstTrust} | ${triggers} | ${entry.environmentGated ? "yes" : "no"}`,
+      `${entry.name} | ${entry.class} | ${entry.worstTrust} | ${triggers} | ${environment}`,
     );
   }
 }
@@ -118,6 +123,14 @@ const RULE_HELP: Record<string, string> = {
     "A self-hosted runner is reachable from fork/outsider code.",
   UNKNOWN_TRIGGER_TRUST: "Trigger trust is not modelled; human call needed.",
   WORKFLOW_UNPARSED: "Workflow could not be parsed; reachability unknown.",
+  OIDC_CLOUD_ROLE_BROAD_TRIGGER:
+    "An OIDC token can be minted and a cloud role assumed from a broad trigger.",
+  LOCAL_ACTION_UNSCANNED:
+    "A secret is handed to a local action whose contents could not be proven clean.",
+  SECRET_GUARD_UNPROVEN:
+    "A secret sits behind an actor guard cireach cannot prove.",
+  GUARD_RECOGNIZED: "A secret sits behind a recognised trusted-actor guard.",
+  JOB_NEVER_RUNS: "A job guarded by if: false never runs.",
 };
 
 function sarif(result: ScanResult): string {
@@ -184,14 +197,44 @@ function parseArgs(args: string[]): Options | null {
     summaryFile: null,
     failOn: "exposed",
   };
+  const valueFlags: Record<string, (value: string) => void> = {
+    "--sarif": (v) => {
+      opts.sarifFile = v;
+    },
+    "--summary": (v) => {
+      opts.summaryFile = v;
+    },
+    "--fail-on": (v) => {
+      opts.failOn = v;
+    },
+  };
   for (let i = 0; i < args.length; i++) {
     const arg = args[i] ?? "";
-    if (arg === "--json") opts.json = true;
-    else if (arg === "--sarif") opts.sarifFile = args[++i] ?? null;
-    else if (arg === "--summary") opts.summaryFile = args[++i] ?? null;
-    else if (arg === "--fail-on") opts.failOn = args[++i] ?? "";
-    else if (arg.startsWith("--")) return null;
-    else opts.positional.push(arg);
+    if (arg === "--json") {
+      opts.json = true;
+      continue;
+    }
+    const eq = arg.indexOf("=");
+    const flag = eq > 0 ? arg.slice(0, eq) : arg;
+    const setter = valueFlags[flag];
+    if (setter) {
+      let value: string | undefined;
+      if (eq > 0) {
+        value = arg.slice(eq + 1);
+      } else {
+        value = args[i + 1];
+        i += 1;
+      }
+      // A missing value, an empty --flag= value, or another flag in
+      // the value slot is a usage error, never a silent scan.
+      if (value === undefined || value === "" || value.startsWith("--")) {
+        return null;
+      }
+      setter(value);
+      continue;
+    }
+    if (arg.startsWith("-") && arg !== "-") return null;
+    opts.positional.push(arg);
   }
   if (!["exposed", "review", "never"].includes(opts.failOn)) return null;
   return opts;
@@ -214,6 +257,17 @@ function main(argv: string[]): number {
   }
 
   if (command === "scan" || command === "inventory") {
+    if (opts.positional.length > 1) {
+      console.error(USAGE);
+      return 64;
+    }
+    if (
+      command === "inventory" &&
+      (opts.sarifFile !== null || opts.summaryFile !== null)
+    ) {
+      console.error(USAGE);
+      return 64;
+    }
     const dir = opts.positional[0] ?? ".";
     const result = scanRepo(dir);
     if (result.workflows.length === 0) {
@@ -260,12 +314,23 @@ function main(argv: string[]): number {
   }
 
   if (command === "explain") {
-    const name = opts.positional[0];
-    const dir = opts.positional[1] ?? ".";
-    if (!name) {
+    if (
+      opts.positional.length > 2 ||
+      opts.json ||
+      opts.sarifFile !== null ||
+      opts.summaryFile !== null
+    ) {
       console.error(USAGE);
       return 64;
     }
+    const rawName = opts.positional[0];
+    const dir = opts.positional[1] ?? ".";
+    if (!rawName) {
+      console.error(USAGE);
+      return 64;
+    }
+    // Secret names are case-insensitive on GitHub.
+    const name = rawName.startsWith("(") ? rawName : rawName.toUpperCase();
     const result = scanRepo(dir);
     const entry = result.inventory.find((e) => e.name === name);
     if (!entry) {
@@ -279,8 +344,17 @@ function main(argv: string[]): number {
     );
     console.log(`  jobs: ${entry.jobs.join(", ")}`);
     console.log(
-      `  environment gate on every job: ${entry.environmentGated ? "yes" : "no"}`,
+      `  environment: ${
+        entry.environmentNamed
+          ? "environment named (protection unknown) on every job"
+          : "none on at least one job"
+      }`,
     );
+    if (entry.guarded) {
+      console.log(
+        "  guard: recognised MEMBER/OWNER/COLLABORATOR author_association guard on every use",
+      );
+    }
     const related = result.findings.filter((f) => f.secret === name);
     if (related.length === 0) {
       console.log("  findings: none");

@@ -111,3 +111,30 @@ test("action.yml exists and declares the gate inputs", () => {
   assert.match(action, /using: composite/);
   assert.ok(existsSync(join(ROOT, "demo", "transcript.txt")));
 });
+
+test("CLI usage errors exit 64: missing flag values and extra positionals", () => {
+  for (const args of [
+    ["scan", "examples/clean-repo", "--sarif"],
+    ["scan", "examples/clean-repo", "--summary"],
+    ["scan", "examples/clean-repo", "--fail-on"],
+    ["scan", "examples/clean-repo", "--sarif", "--json"],
+    ["scan", "examples/clean-repo", "--sarif="],
+    ["scan", "examples/clean-repo", "extra-positional"],
+    ["inventory", "examples/clean-repo", "extra-positional"],
+    ["inventory", "examples/clean-repo", "--sarif", "out.sarif"],
+    ["explain", "NPM_TOKEN", "examples/exposed-repo", "extra"],
+    ["explain"],
+    ["scan", "examples/clean-repo", "--bogus"],
+  ]) {
+    const { code } = run(args);
+    assert.equal(code, 64, args.join(" "));
+  }
+});
+
+test("CLI --flag=value form works and explain is case-insensitive", () => {
+  const scan = run(["scan", "examples/exposed-repo", "--fail-on=never"]);
+  assert.equal(scan.code, 0);
+  const explain = run(["explain", "npm_token", "examples/exposed-repo"]);
+  assert.equal(explain.code, 0);
+  assert.match(explain.stdout, /NPM_TOKEN/);
+});
