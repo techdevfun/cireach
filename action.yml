@@ -1,0 +1,57 @@
+name: cireach
+description: >-
+  Map every CI credential to the triggers that can reach it and who can
+  fire those triggers; fail the job when an outsider-fireable trigger
+  reaches a publish, signing or cloud key. Offline, reads workflow
+  files only, never reads secret values.
+author: TECHDEV
+inputs:
+  path:
+    description: Repository root to scan (expects .github/workflows under it)
+    required: false
+    default: "."
+  fail-on:
+    description: "Gate threshold: exposed, review or never"
+    required: false
+    default: "exposed"
+  sarif:
+    description: Optional path to write a SARIF report for code scanning
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 20
+    - name: Build cireach from source
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: |
+        npm ci --ignore-scripts
+        npm run build
+    - name: Run cireach gate
+      shell: bash
+      env:
+        CR_PATH: ${{ inputs.path }}
+        CR_FAIL_ON: ${{ inputs.fail-on }}
+        CR_SARIF: ${{ inputs.sarif }}
+      run: |
+        set -eu
+        cli="${{ github.action_path }}/dist/cli.js"
+        summary="$(mktemp)"
+        args=(scan "$CR_PATH" --fail-on "$CR_FAIL_ON" --summary "$summary")
+        if [ -n "$CR_SARIF" ]; then
+          args+=(--sarif "$CR_SARIF")
+        fi
+        set +e
+        node "$cli" "${args[@]}"
+        code=$?
+        set -e
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -s "$summary" ]; then
+          cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+        fi
+        exit "$code"
+branding:
+  icon: key
+  color: red

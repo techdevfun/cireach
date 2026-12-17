@@ -1,0 +1,24 @@
+name: PR labeler and preview publish
+on:
+  pull_request_target:
+    types: [opened, synchronize]
+permissions:
+  contents: write
+  pull-requests: write
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Build preview from PR code
+        run: npm ci && npm run build
+      - name: Publish preview package
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --tag preview
+      - name: Notify chat
+        uses: some-vendor/notify-action@v2
+        with:
+          webhook: ${{ secrets.CHAT_WEBHOOK }}

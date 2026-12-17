@@ -1,0 +1,113 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const CLI = new URL("../dist/cli.js", import.meta.url).pathname;
+const ROOT = new URL("..", import.meta.url).pathname;
+
+function run(args) {
+  try {
+    const stdout = execFileSync("node", [CLI, ...args], {
+      cwd: ROOT,
+      encoding: "utf8",
+    });
+    return { code: 0, stdout, stderr: "" };
+  } catch (err) {
+    return {
+      code: err.status ?? 1,
+      stdout: err.stdout?.toString() ?? "",
+      stderr: err.stderr?.toString() ?? "",
+    };
+  }
+}
+
+test("scan exposed example: EXPOSED, exit 1, names the publish token", () => {
+  const { code, stdout } = run(["scan", "examples/exposed-repo"]);
+  assert.equal(code, 1);
+  assert.match(stdout, /verdict: EXPOSED/);
+  assert.match(stdout, /NPM_TOKEN/);
+  assert.match(stdout, /PWN_REQUEST_CHECKOUT/);
+});
+
+test("scan clean example: CONTAINED, exit 0", () => {
+  const { code, stdout } = run(["scan", "examples/clean-repo"]);
+  assert.equal(code, 0);
+  assert.match(stdout, /verdict: CONTAINED/);
+});
+
+test("scan --fail-on never reports but exits 0", () => {
+  const { code, stdout } = run([
+    "scan",
+    "examples/exposed-repo",
+    "--fail-on",
+    "never",
+  ]);
+  assert.equal(code, 0);
+  assert.match(stdout, /verdict: EXPOSED/);
+});
+
+test("scan --json is parseable and carries findings", () => {
+  const { stdout } = run(["scan", "examples/exposed-repo", "--json"]);
+  const doc = JSON.parse(stdout);
+  assert.equal(doc.verdict, "EXPOSED");
+  assert.ok(doc.findings.length >= 3);
+  assert.ok(doc.inventory.some((e) => e.name === "NPM_TOKEN"));
+});
+
+test("scan writes SARIF and markdown summary", () => {
+  const dir = mkdtempSync(join(tmpdir(), "cireach-"));
+  const sarifPath = join(dir, "out.sarif");
+  const summaryPath = join(dir, "summary.md");
+  const { code } = run([
+    "scan",
+    "examples/exposed-repo",
+    "--sarif",
+    sarifPath,
+    "--summary",
+    summaryPath,
+    "--fail-on",
+    "never",
+  ]);
+  assert.equal(code, 0);
+  const sarif = JSON.parse(readFileSync(sarifPath, "utf8"));
+  assert.equal(sarif.version, "2.1.0");
+  assert.ok(sarif.runs[0].results.length >= 3);
+  assert.match(readFileSync(summaryPath, "utf8"), /EXPOSED/);
+});
+
+test("inventory lists credentials with worst trust", () => {
+  const { code, stdout } = run(["inventory", "examples/exposed-repo"]);
+  assert.equal(code, 0);
+  assert.match(stdout, /NPM_TOKEN \| publish \| untrusted/);
+});
+
+test("explain traces one credential; unknown name exits 2", () => {
+  const ok = run(["explain", "NPM_TOKEN", "examples/exposed-repo"]);
+  assert.equal(ok.code, 0);
+  assert.match(ok.stdout, /pull_request_target \(untrusted\)/);
+  const missing = run(["explain", "NOPE_TOKEN", "examples/exposed-repo"]);
+  assert.equal(missing.code, 2);
+});
+
+test("scan of a directory without workflows exits 2 (UNKNOWN)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "cireach-empty-"));
+  const { code, stderr } = run(["scan", dir]);
+  assert.equal(code, 2);
+  assert.match(stderr, /UNKNOWN/);
+});
+
+test("dogfood: scanning this repo is not EXPOSED", () => {
+  const { code, stdout } = run(["scan", "."]);
+  assert.equal(code, 0);
+  assert.doesNotMatch(stdout, /verdict: EXPOSED/);
+});
+
+test("action.yml exists and declares the gate inputs", () => {
+  const action = readFileSync(join(ROOT, "action.yml"), "utf8");
+  assert.match(action, /fail-on:/);
+  assert.match(action, /using: composite/);
+  assert.ok(existsSync(join(ROOT, "demo", "transcript.txt")));
+});
