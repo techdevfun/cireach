@@ -131,6 +131,10 @@ const RULE_HELP: Record<string, string> = {
     "A secret sits behind an actor guard cireach cannot prove.",
   GUARD_RECOGNIZED: "A secret sits behind a recognised trusted-actor guard.",
   JOB_NEVER_RUNS: "A job guarded by if: false never runs.",
+  OIDC_TOKEN_BROAD_TRIGGER:
+    "An OIDC token can be minted from a broad trigger; what it is exchanged for is unproven.",
+  TOKEN_TO_UNPINNED_ACTION:
+    "A write-capable GITHUB_TOKEN is handed to an action not pinned to a commit SHA.",
 };
 
 function sarif(result: ScanResult): string {

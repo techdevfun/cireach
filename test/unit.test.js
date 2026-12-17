@@ -809,8 +809,15 @@ test("author_association guard removes false EXPOSED; unproven guard is REVIEW",
   );
   assert.equal(actorGuard.verdict, "REVIEW");
   assert.equal(parseGuard("false"), "never");
+  // Without trigger context the actor object cannot be proven.
   assert.equal(
     parseGuard("github.event.issue.author_association == 'COLLABORATOR'"),
+    "unproven",
+  );
+  assert.equal(
+    parseGuard("github.event.issue.author_association == 'COLLABORATOR'", [
+      "issues",
+    ]),
     "trusted-actors",
   );
 });
@@ -854,4 +861,562 @@ test("expanded publish/cloud classes: VAULT, JFROG, SONAR, ARTIFACTORY, NEXUS, C
     ].join("\n"),
   );
   assert.equal(verdict, "REVIEW");
+});
+
+// --- Regression tests from the independent council round 2 probe
+// (2026-12-17 evening): HIGH-3 guard bypasses and the medium cases.
+
+function guardedSecretYaml(trigger, guard, extraJobLines = []) {
+  return jobYaml(trigger, [
+    `if: ${guard}`,
+    "runs-on: ubuntu-latest",
+    ...extraJobLines,
+    "steps:",
+    "  - env:",
+    "      T: ${{ secrets.NPM_TOKEN }}",
+    "    run: echo ok",
+  ]);
+}
+
+test("HIGH-3: wrong-object author_association guard is REVIEW, never CONTAINED", () => {
+  const cases = [
+    // Outsider comments on a member's issue.
+    ["issue_comment", "github.event.issue.author_association == 'MEMBER'"],
+    // Outsider reviews a member's pull request.
+    [
+      "pull_request_review_comment",
+      "github.event.pull_request.author_association == 'MEMBER'",
+    ],
+    // Outsider comments on a member's discussion.
+    [
+      "discussion_comment",
+      "github.event.discussion.author_association == 'MEMBER'",
+    ],
+    // Reviewer is the review author, not the pull request author.
+    [
+      "pull_request_review",
+      "github.event.pull_request.author_association == 'OWNER'",
+    ],
+    // Comment object does not exist as actor on pull_request_target.
+    [
+      "pull_request_target",
+      "github.event.comment.author_association == 'MEMBER'",
+    ],
+    // No provable actor object on workflow_run at all.
+    [
+      "workflow_run",
+      "github.event.workflow_run.author_association == 'MEMBER'",
+    ],
+  ];
+  for (const [trigger, guard] of cases) {
+    const { findings, verdict } = scanOne(guardedSecretYaml(trigger, guard));
+    assert.equal(verdict, "REVIEW", `${trigger} ${guard}`);
+    assert.ok(rules(findings).includes("SECRET_GUARD_UNPROVEN"), trigger);
+    assert.ok(!rules(findings).includes("GUARD_RECOGNIZED"), trigger);
+  }
+});
+
+test("HIGH-3: negated and comparison-wrapped guards are REVIEW", () => {
+  const guards = [
+    "(github.event.comment.author_association == 'MEMBER') == false",
+    "${{ !(github.event.comment.author_association == 'MEMBER') }}",
+    "github.event.comment.author_association != 'NONE'",
+    "github.event.comment.author_association == 'MEMBER' == false",
+    "github.event.comment.author_association != github.event.issue.author_association",
+    "contains(github.event.comment.body, 'MEMBER') && github.event.comment.author_association != github.event.issue.author_association",
+    "contains(github.event.comment.author_association, 'MEMBER')",
+    'contains(fromJSON(\'["MEMBER", "CONTRIBUTOR"]\'), github.event.comment.author_association)',
+    "github.event.comment.author_association == 'CONTRIBUTOR'",
+    "github.event.comment.author_association == 'MEMBER' || github.event.comment.author_association == 'NONE'",
+    "github.event.comment.author_association == 'MEMBER' || contains(github.event.comment.body, 'MEMBER')",
+  ];
+  for (const guard of guards) {
+    const { findings, verdict } = scanOne(
+      guardedSecretYaml("issue_comment", guard),
+    );
+    assert.equal(verdict, "REVIEW", guard);
+    assert.ok(rules(findings).includes("SECRET_GUARD_UNPROVEN"), guard);
+  }
+});
+
+test("HIGH-3: wrong-object guard with secrets: inherit is REVIEW, not silent", () => {
+  const { findings, verdict } = scanOne(
+    jobYaml("issue_comment", [
+      "if: github.event.issue.author_association == 'MEMBER'",
+      "uses: octo-org/shared/.github/workflows/deploy.yml@main",
+      "secrets: inherit",
+    ]),
+  );
+  assert.equal(verdict, "REVIEW");
+  assert.ok(rules(findings).includes("SECRETS_INHERIT"));
+});
+
+test("HIGH-3: correct-object guards stay recognised per trigger", () => {
+  const cases = [
+    ["issue_comment", "github.event.comment.author_association == 'MEMBER'"],
+    [
+      "discussion_comment",
+      "github.event.comment.author_association == 'OWNER'",
+    ],
+    [
+      "pull_request_review_comment",
+      "'COLLABORATOR' == github.event.comment.author_association",
+    ],
+    [
+      "pull_request_review",
+      "github.event.review.author_association == 'MEMBER'",
+    ],
+    [
+      "pull_request_target",
+      "github.event.pull_request.author_association == 'MEMBER'",
+    ],
+    ["issues", "github.event.issue.author_association == 'MEMBER'"],
+    ["discussion", "github.event.discussion.author_association == 'OWNER'"],
+    // Exact contains(fromJSON([...]), actor) form, every value trusted.
+    [
+      "issue_comment",
+      'contains(fromJSON(\'["MEMBER", "OWNER"]\'), github.event.comment.author_association)',
+    ],
+    // Extra conjuncts only narrow a proven branch.
+    [
+      "issue_comment",
+      "github.event.comment.author_association == 'MEMBER' && contains(github.event.comment.body, '/deploy')",
+    ],
+    // Bracket form of the property.
+    ["issue_comment", "github.event.comment['author_association'] == 'MEMBER'"],
+  ];
+  for (const [trigger, guard] of cases) {
+    const { findings, verdict } = scanOne(guardedSecretYaml(trigger, guard));
+    assert.notEqual(verdict, "EXPOSED", `${trigger} ${guard}`);
+    assert.ok(rules(findings).includes("GUARD_RECOGNIZED"), trigger);
+    assert.ok(!rules(findings).includes("SECRET_GUARD_UNPROVEN"), trigger);
+  }
+  // Multi-trigger: the guard must be provable for every trigger.
+  const mixed = scanOne(
+    [
+      "on: [issue_comment, pull_request_target]",
+      "permissions:",
+      "  contents: read",
+      "jobs:",
+      "  main:",
+      "    if: github.event.comment.author_association == 'MEMBER'",
+      "    runs-on: ubuntu-latest",
+      "    steps:",
+      "      - env:",
+      "          T: ${{ secrets.NPM_TOKEN }}",
+      "        run: echo ok",
+    ].join("\n"),
+  );
+  assert.equal(mixed.verdict, "REVIEW");
+  assert.ok(rules(mixed.findings).includes("SECRET_GUARD_UNPROVEN"));
+});
+
+test("guard placement: step guard does not cover job/workflow env secrets", () => {
+  // Secret in step env behind a correct step guard: recognised.
+  const stepGuarded = scanOne(
+    jobYaml("issue_comment", [
+      "runs-on: ubuntu-latest",
+      "steps:",
+      "  - if: github.event.comment.author_association == 'MEMBER'",
+      "    env:",
+      "      T: ${{ secrets.NPM_TOKEN }}",
+      "    run: echo ok",
+    ]),
+  );
+  assert.ok(rules(stepGuarded.findings).includes("GUARD_RECOGNIZED"));
+  // Secret in job env is issued to the job even if the step is guarded.
+  const jobEnv = scanOne(
+    jobYaml("issue_comment", [
+      "runs-on: ubuntu-latest",
+      "env:",
+      "  T: ${{ secrets.NPM_TOKEN }}",
+      "steps:",
+      "  - if: github.event.comment.author_association == 'MEMBER'",
+      "    run: echo ok",
+    ]),
+  );
+  assert.equal(jobEnv.verdict, "EXPOSED");
+  // Secret in workflow env likewise.
+  const workflowEnv = scanOne(
+    [
+      "on: issue_comment",
+      "permissions:",
+      "  contents: read",
+      "env:",
+      "  T: ${{ secrets.NPM_TOKEN }}",
+      "jobs:",
+      "  main:",
+      "    runs-on: ubuntu-latest",
+      "    steps:",
+      "      - if: github.event.comment.author_association == 'MEMBER'",
+      "        run: echo ok",
+    ].join("\n"),
+  );
+  assert.equal(workflowEnv.verdict, "EXPOSED");
+  // Wrong-object step guard: REVIEW.
+  const wrongStep = scanOne(
+    jobYaml("issue_comment", [
+      "runs-on: ubuntu-latest",
+      "steps:",
+      "  - if: github.event.issue.author_association == 'MEMBER'",
+      "    env:",
+      "      T: ${{ secrets.NPM_TOKEN }}",
+      "    run: echo ok",
+    ]),
+  );
+  assert.equal(wrongStep.verdict, "REVIEW");
+  assert.ok(rules(wrongStep.findings).includes("SECRET_GUARD_UNPROVEN"));
+});
+
+test("OIDC: hand-rolled mint and bare id-token on broad triggers are REVIEW", () => {
+  const shape = (triggerLines, stepLines, extra = []) =>
+    [
+      ...triggerLines,
+      "permissions:",
+      "  contents: read",
+      "  id-token: write",
+      "jobs:",
+      "  deploy:",
+      "    runs-on: ubuntu-latest",
+      ...extra,
+      "    steps:",
+      ...stepLines,
+    ].join("\n");
+  const branchPush = ["on:", "  push:", "    branches: [main]"];
+  // curl mint with audience, no known cloud action.
+  const curlMint = scanOne(
+    shape(branchPush, [
+      '      - run: curl -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=prod"',
+    ]),
+  );
+  assert.equal(curlMint.verdict, "REVIEW");
+  assert.ok(rules(curlMint.findings).includes("OIDC_TOKEN_BROAD_TRIGGER"));
+  // Pinned oidc-exchange action with an audience input.
+  const exchange = scanOne(
+    shape(branchPush, [
+      "      - uses: some-vendor/oidc-exchange@0123456789abcdef0123456789abcdef01234567",
+      "        with:",
+      "          audience: prod",
+    ]),
+  );
+  assert.equal(exchange.verdict, "REVIEW");
+  assert.ok(rules(exchange.findings).includes("OIDC_TOKEN_BROAD_TRIGGER"));
+  // Bare id-token: write, no evidence at all, branch push.
+  const bare = scanOne(shape(branchPush, ["      - run: echo hi"]));
+  assert.equal(bare.verdict, "REVIEW");
+  assert.ok(rules(bare.findings).includes("OIDC_TOKEN_BROAD_TRIGGER"));
+  // Schedule and unknown triggers too, environment does not prove it.
+  const scheduled = scanOne(
+    shape(
+      ["on:", "  schedule:", "    - cron: '0 0 * * *'"],
+      ["      - run: echo hi"],
+    ),
+  );
+  assert.equal(scheduled.verdict, "REVIEW");
+  const withEnv = scanOne(
+    shape(
+      branchPush,
+      ["      - run: echo hi"],
+      ["    environment: production"],
+    ),
+  );
+  assert.equal(withEnv.verdict, "REVIEW");
+  // Narrow triggers stay contained: release and tag push.
+  assert.equal(
+    scanOne(shape(["on: release"], ["      - run: echo hi"])).verdict,
+    "CONTAINED",
+  );
+  assert.equal(
+    scanOne(
+      shape(["on:", "  push:", "    tags: ['v*']"], ["      - run: echo hi"]),
+    ).verdict,
+    "CONTAINED",
+  );
+});
+
+test("runs-on expression labels are REVIEW unless matrix proves hosted", () => {
+  const shape = (runsOn, extra = []) =>
+    jobYaml("pull_request", [
+      ...extra,
+      `runs-on: ${runsOn}`,
+      "steps:",
+      "  - run: npm test",
+    ]);
+  for (const label of [
+    "${{ vars.RUNNER_LABEL }}",
+    "${{ inputs.runner }}",
+    "${{ needs.pick.outputs.runner }}",
+    "${{ matrix.os }}",
+  ]) {
+    const { findings, verdict } = scanOne(shape(label));
+    assert.equal(verdict, "REVIEW", label);
+    assert.ok(rules(findings).includes("SELF_HOSTED_UNTRUSTED"), label);
+  }
+  // Matrix axis with a custom label value: REVIEW.
+  const customMatrix = scanOne(
+    shape("${{ matrix.os }}", [
+      "strategy:",
+      "  matrix:",
+      "    os: [ubuntu-latest, gpu-runner]",
+    ]),
+  );
+  assert.equal(customMatrix.verdict, "REVIEW");
+  // Matrix axis proven hosted stays contained (also covered above).
+  const hostedMatrix = scanOne(
+    shape("${{ matrix.os }}", [
+      "strategy:",
+      "  matrix:",
+      "    os: [ubuntu-24.04, macos-15, windows-2025]",
+    ]),
+  );
+  assert.equal(hostedMatrix.verdict, "CONTAINED");
+  // Self-hosted on an unknown trigger (watch) is REVIEW, not silent.
+  const watch = scanOne(
+    jobYaml("watch", [
+      "runs-on: [self-hosted, linux]",
+      "steps:",
+      "  - run: echo hi",
+    ]),
+  );
+  assert.equal(watch.verdict, "REVIEW");
+  assert.ok(rules(watch.findings).includes("SELF_HOSTED_UNTRUSTED"));
+});
+
+test("pwn: literal refs/pull head and head sha via env are caught", () => {
+  const literal = scanOne(
+    jobYaml("pull_request_target", [
+      "runs-on: ubuntu-latest",
+      "steps:",
+      "  - uses: actions/checkout@v4",
+      "    with:",
+      "      ref: refs/pull/123/head",
+      "  - run: npm test",
+    ]),
+  );
+  assert.equal(literal.verdict, "REVIEW");
+  assert.ok(rules(literal.findings).includes("PWN_REQUEST_CHECKOUT"));
+  const viaJobEnv = scanOne(
+    jobYaml("pull_request_target", [
+      "runs-on: ubuntu-latest",
+      "env:",
+      "  HEAD_SHA: ${{ github.event.pull_request.head.sha }}",
+      "steps:",
+      "  - uses: actions/checkout@v4",
+      "    with:",
+      "      ref: ${{ env.HEAD_SHA }}",
+      "  - run: npm test",
+    ]),
+  );
+  assert.ok(rules(viaJobEnv.findings).includes("PWN_REQUEST_CHECKOUT"));
+  const viaStepEnvRun = scanOne(
+    jobYaml("pull_request_target", [
+      "runs-on: ubuntu-latest",
+      "steps:",
+      "  - env:",
+      "      HEAD_REF: ${{ github.head_ref }}",
+      "    run: git fetch origin $HEAD_REF && git checkout FETCH_HEAD",
+    ]),
+  );
+  assert.ok(rules(viaStepEnvRun.findings).includes("PWN_REQUEST_CHECKOUT"));
+  // Echoing a head-derived env var is not a checkout.
+  const echoOnly = scanOne(
+    jobYaml("pull_request_target", [
+      "runs-on: ubuntu-latest",
+      "env:",
+      "  HEAD_SHA: ${{ github.event.pull_request.head.sha }}",
+      "steps:",
+      "  - run: echo $HEAD_SHA",
+    ]),
+  );
+  assert.ok(!rules(echoOnly.findings).includes("PWN_REQUEST_CHECKOUT"));
+});
+
+test("github.token to unpinned action with write scope is REVIEW", () => {
+  const shape = (perms, uses, tokenExpr) =>
+    [
+      "on:",
+      "  push:",
+      "    branches: [main]",
+      "permissions:",
+      ...perms,
+      "jobs:",
+      "  main:",
+      "    runs-on: ubuntu-latest",
+      "    steps:",
+      `      - uses: ${uses}`,
+      "        with:",
+      `          token: ${tokenExpr}`,
+    ].join("\n");
+  const write = scanOne(
+    shape(
+      ["  contents: write"],
+      "some-vendor/release-action@v1",
+      "${{ github.token }}",
+    ),
+  );
+  assert.equal(write.verdict, "REVIEW");
+  assert.ok(rules(write.findings).includes("TOKEN_TO_UNPINNED_ACTION"));
+  const secretToken = scanOne(
+    shape(
+      ["  contents: write"],
+      "docker://some-vendor/tool:latest",
+      "${{ secrets.GITHUB_TOKEN }}",
+    ),
+  );
+  assert.ok(rules(secretToken.findings).includes("TOKEN_TO_UNPINNED_ACTION"));
+  // Read-only token to an unpinned action, and write token to a
+  // pinned action, are not flagged by this rule.
+  const readOnly = scanOne(
+    shape(
+      ["  contents: read"],
+      "some-vendor/release-action@v1",
+      "${{ github.token }}",
+    ),
+  );
+  assert.ok(!rules(readOnly.findings).includes("TOKEN_TO_UNPINNED_ACTION"));
+  const pinned = scanOne(
+    shape(
+      ["  contents: write"],
+      "some-vendor/release-action@0123456789abcdef0123456789abcdef01234567",
+      "${{ github.token }}",
+    ),
+  );
+  assert.ok(!rules(pinned.findings).includes("TOKEN_TO_UNPINNED_ACTION"));
+  // toJSON(github) serialises the token too.
+  assert.deepEqual(findSecretRefs("${{ toJSON(github) }}"), ["GITHUB_TOKEN"]);
+  assert.deepEqual(findSecretRefs("${{ github.token }}"), ["GITHUB_TOKEN"]);
+});
+
+test("secret via job outputs reaches needs consumers; source guard covers it", () => {
+  const shape = (sourceGuard) =>
+    [
+      "on: issue_comment",
+      "permissions:",
+      "  contents: read",
+      "jobs:",
+      "  produce:",
+      ...(sourceGuard ? [`    if: ${sourceGuard}`] : []),
+      "    runs-on: ubuntu-latest",
+      "    outputs:",
+      "      token: ${{ secrets.NPM_TOKEN }}",
+      "    steps:",
+      "      - run: echo ok",
+      "  consume:",
+      "    needs: produce",
+      "    runs-on: ubuntu-latest",
+      "    steps:",
+      "      - env:",
+      "          T: ${{ needs.produce.outputs.token }}",
+      "        run: echo ok",
+    ].join("\n");
+  const unguarded = scanOne(shape(null));
+  assert.ok(
+    unguarded.findings.some(
+      (f) => f.rule === "SECRET_ON_UNTRUSTED_TRIGGER" && f.job === "consume",
+    ),
+  );
+  const guarded = scanOne(
+    shape("github.event.comment.author_association == 'MEMBER'"),
+  );
+  assert.notEqual(guarded.verdict, "EXPOSED");
+  assert.ok(
+    !guarded.findings.some((f) => f.rule === "SECRET_ON_UNTRUSTED_TRIGGER"),
+  );
+});
+
+test("secret hand-offs: docker step env, dynamic uses, reusable ref, docker composite", () => {
+  const dockerEnv = scanOne(
+    jobYaml("workflow_dispatch", [
+      "runs-on: ubuntu-latest",
+      "steps:",
+      "  - uses: docker://alpine:3.20",
+      "    env:",
+      "      T: ${{ secrets.CHAT_WEBHOOK }}",
+    ]),
+  );
+  assert.ok(rules(dockerEnv.findings).includes("SECRET_TO_UNPINNED_ACTION"));
+  const dynamicUses = scanOne(
+    jobYaml("workflow_dispatch", [
+      "runs-on: ubuntu-latest",
+      "steps:",
+      "  - uses: ${{ matrix.action }}",
+      "    with:",
+      "      token: ${{ secrets.CHAT_WEBHOOK }}",
+    ]),
+  );
+  assert.ok(rules(dynamicUses.findings).includes("SECRET_TO_UNPINNED_ACTION"));
+  const reusable = scanOne(
+    jobYaml("workflow_dispatch", [
+      "uses: octo-org/shared/.github/workflows/deploy.yml@main",
+      "secrets:",
+      "  token: ${{ secrets.NPM_TOKEN }}",
+    ]),
+  );
+  assert.ok(rules(reusable.findings).includes("SECRET_TO_UNPINNED_ACTION"));
+  // Local docker composite action image is not scanned: REVIEW.
+  const root = mkdtempSync(join(tmpdir(), "cireach-docker-"));
+  mkdirSync(join(root, ".github/actions/tool"), { recursive: true });
+  writeFileSync(
+    join(root, ".github/actions/tool/action.yml"),
+    ["name: tool", "runs:", "  using: docker", "  image: Dockerfile"].join(
+      "\n",
+    ),
+  );
+  const dockerComposite = scanOne(
+    jobYaml("workflow_dispatch", [
+      "runs-on: ubuntu-latest",
+      "steps:",
+      "  - uses: ./.github/actions/tool",
+      "    with:",
+      "      token: ${{ secrets.NPM_TOKEN }}",
+    ]),
+    undefined,
+    root,
+  );
+  assert.equal(dockerComposite.verdict, "REVIEW");
+  assert.ok(rules(dockerComposite.findings).includes("LOCAL_ACTION_UNSCANNED"));
+});
+
+test("runs-on matrix include values and env override untainting", () => {
+  const includeHosted = scanOne(
+    jobYaml("pull_request", [
+      "strategy:",
+      "  matrix:",
+      "    include:",
+      "      - os: ubuntu-latest",
+      "      - os: windows-latest",
+      "runs-on: ${{ matrix.os }}",
+      "steps:",
+      "  - run: npm test",
+    ]),
+  );
+  assert.equal(includeHosted.verdict, "CONTAINED");
+  const includeCustom = scanOne(
+    jobYaml("pull_request", [
+      "strategy:",
+      "  matrix:",
+      "    os: [ubuntu-latest]",
+      "    include:",
+      "      - os: gpu-runner",
+      "runs-on: ${{ matrix.os }}",
+      "steps:",
+      "  - run: npm test",
+    ]),
+  );
+  assert.equal(includeCustom.verdict, "REVIEW");
+  // Step env redefining the variable to a literal ref untaints it.
+  const overridden = scanOne(
+    jobYaml("pull_request_target", [
+      "runs-on: ubuntu-latest",
+      "env:",
+      "  HEAD_SHA: ${{ github.event.pull_request.head.sha }}",
+      "steps:",
+      "  - uses: actions/checkout@v4",
+      "    env:",
+      "      HEAD_SHA: main",
+      "    with:",
+      "      ref: ${{ env.HEAD_SHA }}",
+    ]),
+  );
+  assert.ok(!rules(overridden.findings).includes("PWN_REQUEST_CHECKOUT"));
 });

@@ -31,10 +31,17 @@ export type Severity = "error" | "warning" | "info";
 export type Verdict = "EXPOSED" | "REVIEW" | "CONTAINED" | "UNKNOWN";
 /**
  * An if: guard on a job or step. "trusted-actors" means the guard
- * provably limits the run to MEMBER/OWNER/COLLABORATOR authors;
- * "never" means if: false; "unproven" means an actor-related guard
- * cireach cannot prove, which downgrades EXPOSED to REVIEW rather
- * than silently trusting it.
+ * provably limits the run to MEMBER/OWNER/COLLABORATOR actors: a
+ * direct equality (or the exact contains(fromJSON([...]), ...) form)
+ * on the author_association of the object that IS the actor for
+ * every trigger of the workflow (comment for issue_comment, and so
+ * on; see ACTOR_OBJECT). Any other actor-related shape - wrong
+ * object for the trigger, negation or comparison wrapping such as
+ * "(... == 'MEMBER') == false" or "!=", an unanchored contains(),
+ * a value outside MEMBER/OWNER/COLLABORATOR, or an author guard on
+ * a trigger with no provable actor object - is "unproven", which
+ * downgrades EXPOSED to REVIEW rather than silently trusting it.
+ * "never" means if: false.
  */
 export type Guard = "trusted-actors" | "never" | "unproven" | null;
 
@@ -159,6 +166,10 @@ export interface JobInfo {
   stepUsesList: string[];
   /** Every string key and value in the job tree, for evidence rules. */
   strings: string[];
+  /** strategy.matrix axis -> literal string values, or null if dynamic. */
+  matrixLabels: { [axis: string]: string[] | null };
+  /** Job output name -> secret names its value can carry (needs.*). */
+  outputSecrets: { [output: string]: string[] };
 }
 
 export interface WorkflowInfo {
@@ -244,15 +255,22 @@ const SECRET_REF_RE =
   /\btojson\s*\(\s*secrets\s*\)|(?<![A-Za-z0-9_.])secrets\s*\.\s*\*|(?<![A-Za-z0-9_.])secrets\s*\[\s*([^\]]*?)\s*\]|(?<![A-Za-z0-9_.])secrets\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)/gi;
 const QUOTED_NAME_RE = /^['"]([A-Za-z_][A-Za-z0-9_]*)['"]$/;
 
+const TOKEN_REF_RE =
+  /(?<![A-Za-z0-9_.])github\s*\.\s*token\b|(?<![A-Za-z0-9_.])github\s*\[\s*['"]token['"]\s*\]|\btojson\s*\(\s*github\s*\)/i;
+
 /**
  * Find secret references inside ${{ }} expressions. Secret names are
  * case-insensitive on GitHub, so names are normalised to upper case
  * (secrets.github_token is GITHUB_TOKEN, not a repository secret).
  * Whole-context and dynamic forms yield "(all secrets)".
+ * github.token (and toJSON(github), which serialises the whole
+ * github context including the token) yield GITHUB_TOKEN so token
+ * hand-offs to unpinned actions are modelled too.
  */
 export function findSecretRefs(text: string): string[] {
   const names: string[] = [];
   for (const body of expressionBodies(text)) {
+    if (TOKEN_REF_RE.test(body)) names.push("GITHUB_TOKEN");
     for (const match of body.matchAll(SECRET_REF_RE)) {
       if (match[2] !== undefined) {
         names.push(match[2].toUpperCase());
@@ -284,6 +302,8 @@ interface WalkState {
   context: SecretUse["context"];
   stepUses: string | null;
   guard: Guard;
+  /** Workflow trigger events, so step guards are judged per trigger. */
+  triggers: string[];
 }
 
 /**
@@ -320,13 +340,14 @@ function collectSecrets(
       for (const stepRaw of item) {
         const step = asMap(stepRaw);
         const uses = step ? asString(step["uses"]) : null;
-        const stepGuard = step ? parseGuard(step["if"]) : null;
+        const stepGuard = step ? parseGuard(step["if"], state.triggers) : null;
         collectSecrets(
           stepRaw,
           {
             context: "other",
             stepUses: uses,
             guard: combineGuards(state.guard, stepGuard),
+            triggers: state.triggers,
           },
           out,
         );
@@ -351,6 +372,7 @@ function collectSecrets(
         context,
         stepUses: isStep && stepUses !== null ? stepUses : state.stepUses,
         guard: state.guard,
+        triggers: state.triggers,
       },
       out,
     );
@@ -359,33 +381,140 @@ function collectSecrets(
 
 const TRUSTED_ASSOCIATIONS = ["MEMBER", "OWNER", "COLLABORATOR"];
 
-function hasTrustedAssociation(expr: string): boolean {
-  for (const assoc of TRUSTED_ASSOCIATIONS) {
-    const eq = new RegExp(
-      `author_association\\s*==\\s*['"]${assoc}['"]|['"]${assoc}['"]\\s*==\\s*[\\w.]*author_association`,
-      "i",
-    );
-    if (eq.test(expr)) return true;
+/**
+ * The event object whose author IS the actor who fired the trigger.
+ * A guard on any other object proves nothing: on issue_comment an
+ * outsider can comment on a member's issue, so
+ * github.event.issue.author_association == 'MEMBER' still runs for
+ * outsiders. Triggers absent from this table have no author object
+ * cireach can prove (workflow_run, push, schedule, ...), so an
+ * author_association guard there is unproven, never trusted.
+ * pull_request is included because its author is the actor; the
+ * fork-secret withholding is modelled separately by trigger trust.
+ */
+const ACTOR_OBJECT: Record<string, string> = {
+  issue_comment: "comment",
+  discussion_comment: "comment",
+  pull_request_review_comment: "comment",
+  pull_request_review: "review",
+  pull_request: "pull_request",
+  pull_request_target: "pull_request",
+  issues: "issue",
+  discussion: "discussion",
+};
+
+/** Split on a top-level operator, respecting quotes and parentheses. */
+function splitTopLevel(expr: string, op: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let quote: string | null = null;
+  let last = 0;
+  for (let i = 0; i < expr.length; i += 1) {
+    const ch = expr[i] ?? "";
+    if (quote !== null) {
+      if (ch === quote) {
+        // GitHub escapes a quote inside a string by doubling it.
+        if (expr[i + 1] === quote) i += 1;
+        else quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') quote = ch;
+    else if (ch === "(" || ch === "[") depth += 1;
+    else if (ch === ")" || ch === "]") depth -= 1;
+    else if (depth === 0 && expr.startsWith(op, i)) {
+      parts.push(expr.slice(last, i));
+      i += op.length - 1;
+      last = i + 1;
+    }
   }
-  // contains(fromJSON('["MEMBER", "OWNER"]'), ...author_association)
-  if (
-    /contains\s*\(/i.test(expr) &&
-    /author_association/i.test(expr) &&
-    TRUSTED_ASSOCIATIONS.some((a) => new RegExp(`['"]${a}['"]`).test(expr)) &&
-    !/['"](CONTRIBUTOR|NONE|FIRST_TIMER|FIRST_TIME_CONTRIBUTOR)['"]/.test(expr)
-  ) {
-    return true;
+  parts.push(expr.slice(last));
+  return parts;
+}
+
+/** Strip parentheses that wrap the whole term, nothing else. */
+function stripOuterParens(term: string): string {
+  let t = term.trim();
+  for (;;) {
+    if (!t.startsWith("(") || !t.endsWith(")")) return t;
+    let depth = 0;
+    let quote: string | null = null;
+    let wraps = true;
+    for (let i = 0; i < t.length; i += 1) {
+      const ch = t[i] ?? "";
+      if (quote !== null) {
+        if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === "'" || ch === '"') quote = ch;
+      else if (ch === "(") depth += 1;
+      else if (ch === ")") {
+        depth -= 1;
+        if (depth === 0 && i < t.length - 1) wraps = false;
+      }
+    }
+    if (!wraps || depth !== 0) return t;
+    t = t.slice(1, -1).trim();
   }
-  return false;
 }
 
 /**
- * Classify an if: condition. Only a narrow, provable shape counts as
- * a trusted-actor guard: every || branch must require a MEMBER,
- * OWNER or COLLABORATOR author_association. Actor-related guards in
- * any other shape are "unproven" (REVIEW), never silently trusted.
+ * One anchored, provable guard term for a given actor object:
+ *   github.event.<object>.author_association == 'MEMBER' (or OWNER /
+ *   COLLABORATOR, either operand order, bracket form allowed), or
+ *   contains(fromJSON('["MEMBER", ...]'),
+ *            github.event.<object>.author_association)
+ * with every listed value trusted. The match is anchored to the
+ * whole term, so negation, "== false", "!=", comparisons against
+ * another object, substring contains() and values outside the
+ * trusted set all fail and the guard is unproven.
  */
-export function parseGuard(value: YamlValue | undefined): Guard {
+function isProvableGuardTerm(term: string, actorObject: string): boolean {
+  const t = stripOuterParens(term);
+  const path =
+    `github\\s*\\.\\s*event\\s*\\.\\s*${actorObject}\\s*` +
+    `(?:\\.\\s*author_association|\\[\\s*['"]author_association['"]\\s*\\])`;
+  const value = `['"](MEMBER|OWNER|COLLABORATOR)['"]`;
+  const equality = new RegExp(
+    `^(?:${path}\\s*==\\s*${value}|${value}\\s*==\\s*${path})$`,
+    "i",
+  );
+  if (equality.test(t)) return true;
+  const contains = new RegExp(
+    `^contains\\s*\\(\\s*fromjson\\s*\\(\\s*'((?:[^']|'')*)'\\s*\\)\\s*,\\s*${path}\\s*\\)$`,
+    "i",
+  );
+  const match = contains.exec(t);
+  if (!match?.[1]) return false;
+  try {
+    const listed: unknown = JSON.parse(match[1].replace(/''/g, "'"));
+    return (
+      Array.isArray(listed) &&
+      listed.length > 0 &&
+      listed.every(
+        (v) =>
+          typeof v === "string" &&
+          TRUSTED_ASSOCIATIONS.includes(v.toUpperCase()),
+      )
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Classify an if: condition for a workflow with the given triggers.
+ * Trusted only when every || branch, for every trigger, contains a
+ * provable term on that trigger's actor object as a conjunct (a
+ * conjunction only narrows, so extra && conditions cannot widen a
+ * proven branch; a branch with no proven conjunct proves nothing).
+ * Any other actor-related shape is "unproven" (REVIEW), never
+ * silently trusted. Without trigger context nothing is provable.
+ */
+export function parseGuard(
+  value: YamlValue | undefined,
+  triggers: string[] = [],
+): Guard {
   const raw = asString(value);
   if (raw === null) {
     if (value === false) return "never";
@@ -398,12 +527,18 @@ export function parseGuard(value: YamlValue | undefined): Guard {
     .trim();
   if (/^false$/i.test(expr)) return "never";
   if (/author_association/i.test(expr)) {
-    if (/!/.test(expr.replace(/!=/g, ""))) return "unproven";
-    const branches = expr.split("||");
-    if (branches.every((b) => hasTrustedAssociation(b))) {
-      return "trusted-actors";
-    }
-    return "unproven";
+    if (triggers.length === 0) return "unproven";
+    const branches = splitTopLevel(expr, "||");
+    const provable = triggers.every((trigger) => {
+      const actorObject = ACTOR_OBJECT[trigger];
+      if (actorObject === undefined) return false;
+      return branches.every((branch) =>
+        splitTopLevel(branch, "&&").some((term) =>
+          isProvableGuardTerm(term, actorObject),
+        ),
+      );
+    });
+    return provable ? "trusted-actors" : "unproven";
   }
   if (/github\.(actor|triggering_actor)|event\.sender/i.test(expr)) {
     return "unproven";
@@ -476,23 +611,59 @@ function parseJob(
   raw: YamlValue,
   workflowFile: string,
   workflowLevel: { [k: string]: YamlValue },
+  triggers: string[],
 ): JobInfo {
   const job = asMap(raw) ?? {};
-  const guard = parseGuard(job["if"]);
+  const guard = parseGuard(job["if"], triggers);
   const reusableUses = asString(job["uses"]);
   const secrets: SecretUse[] = [];
   // Workflow-level values (env, run-name, defaults, ...) are issued
   // to every job; the whole job tree is then walked value by value.
   collectSecrets(
     workflowLevel,
-    { context: "other", stepUses: null, guard },
+    { context: "other", stepUses: null, guard, triggers },
     secrets,
   );
   collectSecrets(
     job,
-    { context: "other", stepUses: reusableUses, guard },
+    { context: "other", stepUses: reusableUses, guard, triggers },
     secrets,
   );
+
+  // Env vars whose value is derived from the pull request head.
+  // Passing the head sha/ref through env: does not launder it: a
+  // checkout of ${{ env.HEAD_SHA }} or $HEAD_SHA is still a pwn
+  // request. Workflow/job env taints every step; step env its step.
+  const HEAD_DERIVED =
+    /(pull_request\.head|github\.head_ref|workflow_run\.head|refs\/pull\/[^\s'"]*\/(?:head|merge)\b)/;
+  const envTaint = (envValue: YamlValue | undefined): Map<string, boolean> => {
+    const taint = new Map<string, boolean>();
+    const envMap = asMap(envValue);
+    if (envMap) {
+      for (const [name, value] of Object.entries(envMap)) {
+        const text = asString(value);
+        taint.set(name, text !== null && HEAD_DERIVED.test(text));
+      }
+    }
+    return taint;
+  };
+  // Later scopes override earlier ones: a step env that redefines
+  // the variable to a literal ref untaints it for that step.
+  const mergeTaint = (...maps: Map<string, boolean>[]): Set<string> => {
+    const merged = new Map<string, boolean>();
+    for (const map of maps) {
+      for (const [name, tainted] of map) merged.set(name, tainted);
+    }
+    return new Set(
+      [...merged.entries()].filter(([, t]) => t).map(([name]) => name),
+    );
+  };
+  const workflowTaint = envTaint(workflowLevel["env"]);
+  const jobTaint = envTaint(job["env"]);
+  const referencesTainted = (text: string, tainted: Set<string>): boolean =>
+    [...tainted].some((name) =>
+      new RegExp(`env\\.${name}\\b|\\$\\{?${name}\\b|\\$${name}\\b`).test(text),
+    );
 
   let checkoutUntrustedRef = false;
   let checkoutEvidence: string | null = null;
@@ -502,16 +673,20 @@ function parseJob(
     if (!step) continue;
     const uses = asString(step["uses"]);
     if (uses) stepUsesList.push(uses);
+    const tainted = mergeTaint(workflowTaint, jobTaint, envTaint(step["env"]));
     if (uses && /^actions\/checkout(@|$)/.test(uses)) {
       const withMap = asMap(step["with"]);
       const ref = withMap ? asString(withMap["ref"]) : null;
       const repo = withMap ? asString(withMap["repository"]) : null;
       const probe = `${ref ?? ""} ${repo ?? ""}`;
-      if (
-        /(pull_request\.head|github\.head_ref|workflow_run\.head)/.test(probe)
-      ) {
+      if (HEAD_DERIVED.test(probe)) {
         checkoutUntrustedRef = true;
-        checkoutEvidence = "pull_request.head";
+        checkoutEvidence = /refs\/pull\//.test(probe)
+          ? "refs/pull/.../head"
+          : "pull_request.head";
+      } else if (referencesTainted(probe, tainted)) {
+        checkoutUntrustedRef = true;
+        checkoutEvidence = "pull_request.head (via env)";
       }
     }
     const run = asString(step["run"]);
@@ -521,6 +696,15 @@ function parseJob(
           checkoutUntrustedRef = true;
           checkoutEvidence = evidence;
         }
+      }
+      if (
+        referencesTainted(run, tainted) &&
+        /\b(git\s+(checkout|fetch|clone|pull|switch|restore)|gh\s+pr\s+checkout)\b/.test(
+          run,
+        )
+      ) {
+        checkoutUntrustedRef = true;
+        checkoutEvidence = "pull_request.head (via env)";
       }
     }
   }
@@ -555,6 +739,61 @@ function parseJob(
   collectStrings(job, strings);
   collectStrings(workflowLevel, strings);
 
+  // Matrix axes, so runs-on: ${{ matrix.os }} can be proven
+  // GitHub-hosted only when every literal value is a hosted label.
+  const matrixLabels: { [axis: string]: string[] | null } = {};
+  const matrix = asMap(asMap(job["strategy"])?.["matrix"]);
+  if (matrix) {
+    for (const [axis, value] of Object.entries(matrix)) {
+      if (axis === "include" || axis === "exclude") continue;
+      const items = asList(value);
+      const labels = items.map((item) => asString(item));
+      matrixLabels[axis] =
+        items.length > 0 && labels.every((l) => l !== null)
+          ? (labels as string[])
+          : null;
+    }
+    // include entries can add axis values (or define the axis).
+    for (const entryRaw of asList(matrix["include"])) {
+      const entry = asMap(entryRaw);
+      if (!entry) continue;
+      for (const [axis, value] of Object.entries(entry)) {
+        const label = asString(value);
+        if (label === null) {
+          if (axis in matrixLabels) matrixLabels[axis] = null;
+          continue;
+        }
+        const existing = matrixLabels[axis];
+        if (existing === undefined) matrixLabels[axis] = [label];
+        else if (existing !== null && !existing.includes(label)) {
+          existing.push(label);
+        }
+      }
+    }
+  }
+
+  // Secrets a job output can carry to needs.<job>.outputs consumers:
+  // a direct secret reference in the output value, or a step output
+  // from a job that holds secrets (the step can echo what it held).
+  const outputSecrets: { [output: string]: string[] } = {};
+  const outputsMap = asMap(job["outputs"]);
+  if (outputsMap) {
+    const jobSecretNames = [
+      ...new Set(
+        secrets.map((u) => u.name).filter((n) => n !== "GITHUB_TOKEN"),
+      ),
+    ];
+    for (const [output, value] of Object.entries(outputsMap)) {
+      const text = asString(value) ?? "";
+      const names = new Set(findSecretRefs(text));
+      if (/steps\.[A-Za-z0-9_-]+\.outputs\./.test(text)) {
+        for (const name of jobSecretNames) names.add(name);
+      }
+      names.delete("GITHUB_TOKEN");
+      if (names.size > 0) outputSecrets[output] = [...names];
+    }
+  }
+
   return {
     id,
     workflowFile,
@@ -570,6 +809,8 @@ function parseJob(
     guard,
     stepUsesList,
     strings,
+    matrixLabels,
+    outputSecrets,
   };
 }
 
@@ -607,9 +848,35 @@ export function parseWorkflow(file: string, raw: string): WorkflowInfo {
         workflowLevel[key] = value;
       }
     }
+    const triggerEvents = triggers.map((t) => t.event);
     const jobs = Object.entries(jobsMap).map(([id, jobRaw]) =>
-      parseJob(id, jobRaw, file, workflowLevel),
+      parseJob(id, jobRaw, file, workflowLevel, triggerEvents),
     );
+    // A secret carried through a job output reaches every consumer
+    // of needs.<job>.outputs.<name>. Either gate blocks it: the
+    // source job's guard (it never produces the output for an
+    // outsider) or the consumer's own guard.
+    const byId = new Map(jobs.map((j) => [j.id, j]));
+    for (const job of jobs) {
+      for (const text of job.strings) {
+        for (const match of text.matchAll(
+          /needs\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)/g,
+        )) {
+          const source = match[1] ? byId.get(match[1]) : undefined;
+          const names =
+            source && match[2] ? source.outputSecrets[match[2]] : undefined;
+          if (!source || !names) continue;
+          for (const name of names) {
+            job.secrets.push({
+              name,
+              context: "other",
+              stepUses: null,
+              guard: combineGuards(source.guard, job.guard),
+            });
+          }
+        }
+      }
+    }
     let parseError: string | null = null;
     if (triggers.length === 0) {
       parseError = "workflow declares no triggers (on:)";
@@ -745,6 +1012,9 @@ const GITHUB_HOSTED = /^(ubuntu|windows|macos)-/;
 
 const CLOUD_AUTH_ACTIONS =
   /^(aws-actions\/configure-aws-credentials|google-github-actions\/auth|azure\/login|hashicorp\/vault-action)(@|$)/i;
+/** Evidence a step mints/exchanges an OIDC token by hand. */
+const OIDC_MINT_EVIDENCE =
+  /(ACTIONS_ID_TOKEN_REQUEST|audience|oidc|getIDToken|id[_-]?token)/i;
 const CLOUD_ROLE_EVIDENCE =
   /(role-to-assume|role_arn|role-arn|workload_identity_provider|workload-identity|service_account|service-account|azure[_-]?client[_-]?id|vault[_-]?role|AWS_ROLE|GCP_WORKLOAD|AZURE_CLIENT)/i;
 
@@ -776,6 +1046,9 @@ function localActionProblem(root: string, uses: string): string | null {
   }
   if (!doc) return "its action file is not a mapping";
   const runs = asMap(doc["runs"]);
+  if (asString(runs?.["using"]) === "docker") {
+    return "it is a docker action whose image cireach does not scan";
+  }
   for (const stepRaw of asList(runs?.["steps"])) {
     const step = asMap(stepRaw);
     const stepUses = step ? asString(step["uses"]) : null;
@@ -962,7 +1235,42 @@ export function analyze(workflows: WorkflowInfo[], root?: string): Finding[] {
       }
 
       for (const use of job.secrets) {
-        if (use.guard === "never" || use.name === "GITHUB_TOKEN") continue;
+        if (use.guard === "never") continue;
+        if (use.name === "GITHUB_TOKEN") {
+          // Handing the job token to an unpinned third-party or
+          // docker action is a credential hand-off when the token
+          // can write (or its scope is the invisible repo default).
+          const localProblem =
+            use.stepUses && isLocal(use.stepUses)
+              ? root === undefined
+                ? "cireach was run without a repository root, so the local action could not be scanned"
+                : localActionProblem(root, use.stepUses)
+              : null;
+          if (
+            use.stepUses &&
+            (writes === null || writes.length > 0) &&
+            (localProblem !== null ||
+              (!isLocal(use.stepUses) &&
+                !isFirstParty(use.stepUses) &&
+                !isPinnedSha(use.stepUses)))
+          ) {
+            add({
+              rule: "TOKEN_TO_UNPINNED_ACTION",
+              severity: "warning",
+              secret: "GITHUB_TOKEN",
+              workflow: wf.file,
+              job: job.id,
+              trigger: null,
+              line: lineOf(wf.raw, use.stepUses),
+              message:
+                localProblem !== null
+                  ? `GITHUB_TOKEN is handed to local action ${use.stepUses} in job "${job.id}", where the token ${writes === null ? "scope falls back to the repository default" : `holds write scopes (${writes.join(", ")})`}, but ${localProblem}`
+                  : `GITHUB_TOKEN is handed to unpinned action ${use.stepUses} in job "${job.id}", where the token ${writes === null ? "scope falls back to the repository default" : `holds write scopes (${writes.join(", ")})`}; a moved tag could swap the code that receives it`,
+              fix: "pin the action to a full commit SHA, or drop the token input and narrow permissions to read-only",
+            });
+          }
+          continue;
+        }
         if (use.context === "run") {
           add({
             rule: "SECRET_IN_RUN",
@@ -1046,15 +1354,24 @@ export function analyze(workflows: WorkflowInfo[], root?: string): Finding[] {
         }
       }
 
-      // OIDC: id-token: write plus a cloud role assumption is a
-      // credential even when no long-lived secret is referenced.
+      // OIDC: id-token: write is a mintable credential even when
+      // no long-lived secret is referenced. A known cloud role
+      // assumption is the clearest case, but a hand-rolled mint
+      // (curl to ACTIONS_ID_TOKEN_REQUEST_URL, an oidc-exchange
+      // action, an audience input) or even no visible evidence at
+      // all - any step in the job can request the token - is at
+      // least REVIEW on a broad trigger. Only a narrow trigger
+      // (release, tag push, workflow_dispatch) stays contained.
       const hasIdToken = writes !== null && writes.includes("id-token");
       const cloudAction = job.stepUsesList.find((u) =>
         CLOUD_AUTH_ACTIONS.test(u),
       );
       const cloudEvidence =
         cloudAction !== undefined ||
-        job.strings.some((s) => CLOUD_ROLE_EVIDENCE.test(s));
+        job.strings.some((str) => CLOUD_ROLE_EVIDENCE.test(str));
+      const mintEvidence = job.strings.some((str) =>
+        OIDC_MINT_EVIDENCE.test(str),
+      );
       const oidcBroad = wf.triggers.filter(
         (t) =>
           t.trust === "untrusted" ||
@@ -1063,53 +1380,109 @@ export function analyze(workflows: WorkflowInfo[], root?: string): Finding[] {
           (t.event === "push" && !t.tagOnly) ||
           t.event === "schedule",
       );
-      if (hasIdToken && cloudEvidence && oidcBroad.length > 0 && !jobGuarded) {
-        add({
-          rule: "OIDC_CLOUD_ROLE_BROAD_TRIGGER",
-          severity:
-            untrusted.length > 0 && job.guard !== "unproven"
-              ? "error"
-              : "warning",
-          secret: null,
-          workflow: wf.file,
-          job: job.id,
-          trigger: oidcBroad[0]?.event ?? null,
-          line: lineOf(wf.raw, "id-token"),
-          message: `job "${job.id}" can mint an OIDC token (id-token: write) and assume a cloud role${cloudAction ? ` via ${cloudAction}` : ""} from ${oidcBroad.map((t) => t.event).join(", ")}${job.environment === null ? " with no environment gate" : `; it names environment "${job.environment}" but the protection rules are not visible, so the gate is unproven`}; the cloud trust policy is not in the workflow file`,
-          fix: "restrict the cloud trust policy to the exact repository, branch/tag and environment, and prefer release/tag triggers with required reviewers",
-        });
+      if (hasIdToken && oidcBroad.length > 0 && !jobGuarded) {
+        const envNote =
+          job.environment === null
+            ? " with no environment gate"
+            : `; it names environment "${job.environment}" but the protection rules are not visible, so the gate is unproven`;
+        if (cloudEvidence) {
+          add({
+            rule: "OIDC_CLOUD_ROLE_BROAD_TRIGGER",
+            severity:
+              untrusted.length > 0 && job.guard !== "unproven"
+                ? "error"
+                : "warning",
+            secret: null,
+            workflow: wf.file,
+            job: job.id,
+            trigger: oidcBroad[0]?.event ?? null,
+            line: lineOf(wf.raw, "id-token"),
+            message: `job "${job.id}" can mint an OIDC token (id-token: write) and assume a cloud role${cloudAction ? ` via ${cloudAction}` : ""} from ${oidcBroad.map((t) => t.event).join(", ")}${envNote}; the cloud trust policy is not in the workflow file`,
+            fix: "restrict the cloud trust policy to the exact repository, branch/tag and environment, and prefer release/tag triggers with required reviewers",
+          });
+        } else {
+          add({
+            rule: "OIDC_TOKEN_BROAD_TRIGGER",
+            severity: "warning",
+            secret: null,
+            workflow: wf.file,
+            job: job.id,
+            trigger: oidcBroad[0]?.event ?? null,
+            line: lineOf(wf.raw, "id-token"),
+            message: mintEvidence
+              ? `job "${job.id}" can mint an OIDC token (id-token: write) and shows token mint/exchange evidence from ${oidcBroad.map((t) => t.event).join(", ")}${envNote}; what the token is exchanged for is not provable from the workflow file`
+              : `job "${job.id}" can mint an OIDC token (id-token: write) from ${oidcBroad.map((t) => t.event).join(", ")}${envNote}; no cloud role evidence is visible, but any step in the job can request and exchange the token`,
+            fix: "restrict id-token: write to release/tag triggers with required reviewers, or remove it if nothing exchanges the token",
+          });
+        }
       }
 
+      // Runner labels: a literal non-hosted label is self-hosted;
+      // an expression label is proven GitHub-hosted only when it is
+      // a matrix axis whose every literal value is a hosted label.
+      // vars/inputs/needs/github expressions and unprovable matrix
+      // axes can resolve to a self-hosted runner, so they are
+      // REVIEW on fork, untrusted and unknown triggers - never
+      // silently contained.
       const literalLabels = job.runsOn.filter((l) => !l.includes("${{"));
       const dynamicLabels = job.runsOn.filter((l) => l.includes("${{"));
-      const matrixSelfHosted =
-        dynamicLabels.length > 0 &&
-        job.strings.some((s) => s === "self-hosted");
+      const matrixAxis = (label: string): string | null => {
+        const match = /^\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}$/.exec(
+          label.trim(),
+        );
+        return match?.[1] ?? null;
+      };
+      const dynamicProvenHosted = dynamicLabels.every((label) => {
+        const axis = matrixAxis(label);
+        if (axis === null) return false;
+        const values = job.matrixLabels[axis];
+        return (
+          values !== undefined &&
+          values !== null &&
+          values.length > 0 &&
+          values.every((v) => GITHUB_HOSTED.test(v))
+        );
+      });
+      const matrixSelfHosted = dynamicLabels.some((label) => {
+        const axis = matrixAxis(label);
+        const values = axis === null ? undefined : job.matrixLabels[axis];
+        return (
+          (values !== undefined &&
+            values !== null &&
+            values.some((v) => v === "self-hosted")) ||
+          job.strings.some((str) => str === "self-hosted")
+        );
+      });
+      const dynamicUnproven = dynamicLabels.length > 0 && !dynamicProvenHosted;
       const selfHosted =
         matrixSelfHosted ||
         literalLabels.some(
           (label) => label === "self-hosted" || !GITHUB_HOSTED.test(label),
         );
       const groupOnly = job.runsOnGroup !== null && literalLabels.length === 0;
+      const runnerTriggers = [...untrusted, ...fork, ...unknown];
       if (
-        (selfHosted || groupOnly) &&
-        (fork.length > 0 || untrusted.length > 0) &&
+        (selfHosted || groupOnly || dynamicUnproven) &&
+        runnerTriggers.length > 0 &&
         !jobGuarded
       ) {
         const literal =
           literalLabels.includes("self-hosted") || matrixSelfHosted;
+        const outsiderCode = untrusted.length > 0 || fork.length > 0;
         add({
           rule: "SELF_HOSTED_UNTRUSTED",
-          severity: literal ? "error" : "warning",
+          severity: literal && outsiderCode ? "error" : "warning",
           secret: null,
           workflow: wf.file,
           job: job.id,
-          trigger: (untrusted[0] ?? fork[0])?.event ?? null,
+          trigger: runnerTriggers[0]?.event ?? null,
           line: lineOf(wf.raw, "runs-on"),
           message:
-            groupOnly && !selfHosted
-              ? `job "${job.id}" runs on runner group "${job.runsOnGroup}" with no labels and is reachable via ${[...untrusted, ...fork].map((t) => t.event).join(", ")}; the workflow file cannot prove whether that group is GitHub-hosted or self-hosted`
-              : `job "${job.id}" runs on ${job.runsOn.join(", ")} and is reachable via ${[...untrusted, ...fork].map((t) => t.event).join(", ")}; fork or outsider code would execute on that runner`,
+            groupOnly && !selfHosted && !dynamicUnproven
+              ? `job "${job.id}" runs on runner group "${job.runsOnGroup}" with no labels and is reachable via ${runnerTriggers.map((t) => t.event).join(", ")}; the workflow file cannot prove whether that group is GitHub-hosted or self-hosted`
+              : dynamicUnproven && !selfHosted
+                ? `job "${job.id}" runs on expression label ${dynamicLabels.join(", ")} and is reachable via ${runnerTriggers.map((t) => t.event).join(", ")}; the workflow file cannot prove the label resolves to a GitHub-hosted runner rather than a self-hosted one`
+                : `job "${job.id}" runs on ${job.runsOn.join(", ")} and is reachable via ${runnerTriggers.map((t) => t.event).join(", ")}; fork or outsider code would execute on that runner`,
           fix: "use GitHub-hosted runners for untrusted triggers, or require approval for fork runs and use ephemeral runners",
         });
       }
